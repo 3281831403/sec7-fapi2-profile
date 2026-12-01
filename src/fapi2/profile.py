@@ -10,6 +10,7 @@ verdict is only as good as the blocking subset.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from urllib.parse import urlsplit
 
 LIST_FIELDS = (
     "grant_types",
@@ -22,6 +23,10 @@ FLAG_FIELDS = (
     "dpop_bound_access_tokens",
     "tls_client_certificate_bound_access_tokens",
 )
+STRING_FIELDS = (
+    "scope",
+    "token_endpoint_auth_method",
+)
 RULE_NAMES = (
     "grant_types",
     "response_types",
@@ -33,7 +38,7 @@ RULE_NAMES = (
 )
 
 
-def _verdict(metadata, policy, state):
+def _metadata_error():
     return {
         "ok": False,
         "reason": "metadata",
@@ -64,15 +69,16 @@ def parse_client_metadata(value):
     for field in FLAG_FIELDS:
         if field in out and not isinstance(out[field], bool):
             raise ValueError(f"{field} must be a boolean")
-    if "scope" in out and not isinstance(out["scope"], str):
-        raise ValueError("scope must be a string")
+    for field in STRING_FIELDS:
+        if field in out and not isinstance(out[field], str):
+            raise ValueError(f"{field} must be a string")
     return out
 
 
 def check_grant_type(metadata):
     """Only the authorization code grant is permitted."""
     granted = metadata.get("grant_types", [])
-    if "authorization_code" not in granted:
+    if set(granted) != {"authorization_code"}:
         return "only the authorization code grant is allowed"
     return None
 
@@ -80,7 +86,7 @@ def check_grant_type(metadata):
 def check_response_type(metadata):
     """Only the plain code response type is permitted."""
     responses = metadata.get("response_types", [])
-    if "code" not in responses:
+    if set(responses) != {"code"}:
         return "only the code response type is allowed"
     return None
 
@@ -91,41 +97,48 @@ def check_redirect_uris(metadata):
     if not uris:
         return "at least one redirect uri is required"
     for uri in uris:
-        scheme, separator, remainder = uri.partition("://")
-        if separator != "://" or not remainder:
+        try:
+            parts = urlsplit(uri)
+            hostname = parts.hostname
+        except ValueError:
             return "redirect uris must be absolute"
-        if scheme not in ("https", "http"):
-            return "redirect uris must use https"
+        if not parts.scheme or not parts.netloc:
+            return "redirect uris must be absolute"
+        if parts.scheme == "https":
+            continue
+        if parts.scheme == "http" and hostname == "localhost":
+            continue
+        return "redirect uris must use https"
     return None
 
 
 def check_pkce(metadata):
     """Clients must support exactly S256 code challenges."""
     methods = metadata.get("code_challenge_methods_supported", [])
-    if "S256" not in methods:
+    if set(methods) != {"S256"}:
         return "PKCE must support S256 only"
     return None
 
 
 def check_client_auth(metadata):
     """Confidential clients must use private_key_jwt or mTLS."""
-    method = metadata.get("token_endpoint_auth_method", "")
-    if method not in ("private_key_jwt", "mtls", "client_secret_basic"):
+    method = metadata.get("token_endpoint_auth_method")
+    if method not in ("private_key_jwt", "mtls"):
         return "client authentication must use private_key_jwt or mtls"
     return None
 
 
 def check_par(metadata):
     """Pushed authorization requests must be required, not merely allowed."""
-    if metadata.get("require_pushed_authorization_requests") is False:
+    if metadata.get("require_pushed_authorization_requests") is not True:
         return "pushed authorization requests must be required"
     return None
 
 
 def check_token_binding(metadata):
     """Access tokens must be sender constrained with DPoP or mTLS."""
-    dpop = bool(metadata.get("dpop_bound_access_tokens"))
-    mtls = bool(metadata.get("tls_client_certificate_bound_access_tokens"))
+    dpop = metadata.get("dpop_bound_access_tokens") is True
+    mtls = metadata.get("tls_client_certificate_bound_access_tokens") is True
     if not (dpop or mtls):
         return "access tokens must be sender constrained"
     return None
@@ -161,14 +174,15 @@ def evaluate_profile(metadata, policy, state):
     try:
         meta = parse_client_metadata(metadata)
     except ValueError:
-        return _verdict(metadata, policy, state)
+        return _metadata_error()
 
+    advisory_rules = set(advisory)
     findings = []
-    for rule in sorted(RULE_NAMES):
+    for rule in RULE_NAMES:
         detail = CHECKERS[rule](meta)
         if detail is None:
             continue
-        severity = "blocking"
+        severity = "advisory" if rule in advisory_rules else "blocking"
         findings.append({"rule": rule, "severity": severity, "detail": detail})
         if fail_fast:
             break
